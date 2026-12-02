@@ -1,0 +1,282 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1.0, minimum-scale=1.0, maximum-scale=1.0, user-scalable=no"/>
+<title>notepad</title>
+</head>
+<style type="text/css">
+ol,ul{
+display:block;
+list-style-type:none;
+margin:3px;
+}
+</style><body>
+<div>#include &lt;Wire.h&gt;<br>
+#include &lt;LiquidCrystal_I2C.h&gt;<br>
+#include &lt;DHT.h&gt;<br>
+#include &lt;HX711.h&gt;<br>
+#include &lt;Servo.h&gt;<br>
+#include &lt;Stepper.h&gt;<br>
+<br>
+// PINS<br>
+#define DHTPIN&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; 2<br>
+#define DHTTYPE&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; DHT22<br>
+#define RELAY_HEATER&nbsp;&nbsp;&nbsp; 4<br>
+#define RELAY_BLOWER&nbsp;&nbsp;&nbsp; 5<br>
+#define HX711_DT&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; 6<br>
+#define HX711_SCK&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; 7<br>
+#define SERVO_PIN&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; 9<br>
+#define STEPPER_IN1&nbsp;&nbsp;&nbsp;&nbsp; 22<br>
+#define STEPPER_IN2&nbsp;&nbsp;&nbsp;&nbsp; 24<br>
+#define STEPPER_IN3&nbsp;&nbsp;&nbsp;&nbsp; 26<br>
+#define STEPPER_IN4&nbsp;&nbsp;&nbsp;&nbsp; 28<br>
+#define BTN_UP&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; 30<br>
+#define BTN_DOWN&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; 31<br>
+#define BTN_ENTER&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; 32<br>
+<br>
+// HARDWARE<br>
+LiquidCrystal_I2C lcd(0x27, 16, 2);<br>
+DHT dht(DHTPIN, DHTTYPE);<br>
+HX711 scale;<br>
+Servo dischargeGate;<br>
+const int STEPS_PER_REV = 2048;<br>
+Stepper conveyorStepper(STEPS_PER_REV, STEPPER_IN1, STEPPER_IN3, STEPPER_IN2, STEPPER_IN4);<br>
+<br>
+// SETTINGS<br>
+const float TEMP_MIN&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; = 50.0;<br>
+const float TEMP_MAX&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; = 60.0;<br>
+const float TARGET_MOISTURE = 14.0;<br>
+float CALIBRATION_FACTOR&nbsp;&nbsp;&nbsp; = 105.0;<br>
+<br>
+// FAST BACK-AND-FORTH SPREADER SETTINGS<br>
+const int SPREAD_SPEED&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; = 14;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; // Faster RPM for quick shaking<br>
+const int UNLOAD_SPEED&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; = 7;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; // High-torque RPM for unloading<br>
+const int SPREAD_STEPS&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; = STEPS_PER_REV / 6;&nbsp; // ~60&#176; short stroke (not 360&#176;)<br>
+const int SPREAD_INTERVAL&nbsp;&nbsp; = 800;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; // Rapid back-and-forth every 0.8s<br>
+<br>
+// 360-DEGREE SERVO HALF-TURN (180&#176;) SETTINGS<br>
+const int SERVO_STOP&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; = 90;<br>
+const int SERVO_OPEN_SPD&nbsp; = 50;<br>
+const int SERVO_CLOSE_SPD = 130;<br>
+const int HALF_TURN_MS&nbsp;&nbsp;&nbsp; = 380;<br>
+<br>
+// VARIABLES<br>
+float initialMass = 0.0, initialMC = 22.0, targetMass = 0.0;<br>
+float currentMass = 0.0, currentMC = 22.0;<br>
+float lastTemp = 0.0, lastHum = 0.0;<br>
+bool dryingActive = false, cycleComplete = false;<br>
+int agitateDir = 1, displayPage = 0;<br>
+unsigned long lastSensorUpdate = 0, lastScreenToggle = 0, lastAgitateTime = 0, enterHoldStart = 0;<br>
+<br>
+void moveGateHalfTurn(bool openGate) {<br>
+&nbsp; dischargeGate.attach(SERVO_PIN);<br>
+&nbsp; dischargeGate.write(openGate ? SERVO_OPEN_SPD : SERVO_CLOSE_SPD);<br>
+&nbsp; delay(HALF_TURN_MS);<br>
+&nbsp; dischargeGate.write(SERVO_STOP);<br>
+&nbsp; delay(100);<br>
+&nbsp; dischargeGate.detach();<br>
+&nbsp; lcd.init();<br>
+&nbsp; lcd.backlight();<br>
+}<br>
+<br>
+bool isButtonPressed(int pin) {<br>
+&nbsp; if (digitalRead(pin) == LOW) {<br>
+&nbsp;&nbsp;&nbsp; delay(40);<br>
+&nbsp;&nbsp;&nbsp; if (digitalRead(pin) == LOW) return true;<br>
+&nbsp; }<br>
+&nbsp; return false;<br>
+}<br>
+<br>
+float getButtonMoisture() {<br>
+&nbsp; float mc = 22.0;<br>
+&nbsp; lcd.clear();<br>
+&nbsp; lcd.print("Set Start MC%:");<br>
+&nbsp; while (digitalRead(BTN_ENTER) == LOW) { delay(50); }<br>
+&nbsp; while (true) {<br>
+&nbsp;&nbsp;&nbsp; lcd.setCursor(0, 1);<br>
+&nbsp;&nbsp;&nbsp; lcd.print("MCi: ");<br>
+&nbsp;&nbsp;&nbsp; lcd.print(mc, 1);<br>
+&nbsp;&nbsp;&nbsp; lcd.print("%&nbsp; [OK] ");<br>
+&nbsp;&nbsp;&nbsp; if (isButtonPressed(BTN_UP)) {<br>
+&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; mc = min(35.0f, mc + 0.5f);<br>
+&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; while (digitalRead(BTN_UP) == LOW) { delay(20); }<br>
+&nbsp;&nbsp;&nbsp; }<br>
+&nbsp;&nbsp;&nbsp; if (isButtonPressed(BTN_DOWN)) {<br>
+&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; mc = max(15.0f, mc - 0.5f);<br>
+&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; while (digitalRead(BTN_DOWN) == LOW) { delay(20); }<br>
+&nbsp;&nbsp;&nbsp; }<br>
+&nbsp;&nbsp;&nbsp; if (isButtonPressed(BTN_ENTER)) {<br>
+&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; while (digitalRead(BTN_ENTER) == LOW) { delay(20); }<br>
+&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; delay(200);<br>
+&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; return mc;<br>
+&nbsp;&nbsp;&nbsp; }<br>
+&nbsp; }<br>
+}<br>
+<br>
+void startNewCycle() {<br>
+&nbsp; lcd.clear();<br>
+&nbsp; lcd.print("Taring Scale...");<br>
+&nbsp; lcd.setCursor(0, 1);<br>
+&nbsp; lcd.print("Keep Bed Empty");<br>
+&nbsp; scale.tare();<br>
+&nbsp; delay(1500);<br>
+&nbsp; lcd.clear();<br>
+&nbsp; lcd.print("Load Palay Batch");<br>
+&nbsp; while (digitalRead(BTN_ENTER) == HIGH) {<br>
+&nbsp;&nbsp;&nbsp; float liveWt = max(0.0f, scale.get_units(5));<br>
+&nbsp;&nbsp;&nbsp; lcd.setCursor(0, 1);<br>
+&nbsp;&nbsp;&nbsp; lcd.print("Wt:");<br>
+&nbsp;&nbsp;&nbsp; lcd.print(liveWt, 0);<br>
+&nbsp;&nbsp;&nbsp; lcd.print("g [ENTER]&nbsp; ");<br>
+&nbsp;&nbsp;&nbsp; delay(150);<br>
+&nbsp; }<br>
+&nbsp; while (digitalRead(BTN_ENTER) == LOW) { delay(20); }<br>
+&nbsp; delay(200);<br>
+&nbsp; initialMass = scale.get_units(10);<br>
+&nbsp; if (initialMass &lt; 50.0) initialMass = 500.0;<br>
+&nbsp; initialMC = getButtonMoisture();<br>
+&nbsp; currentMC = initialMC;<br>
+&nbsp; targetMass = initialMass * ((100.0 - initialMC) / (100.0 - TARGET_MOISTURE));<br>
+&nbsp; lcd.clear();<br>
+&nbsp; lcd.print("Mi:");<br>
+&nbsp; lcd.print(initialMass, 0);<br>
+&nbsp; lcd.print("g MC:");<br>
+&nbsp; lcd.print(initialMC, 1);<br>
+&nbsp; lcd.print("%");<br>
+&nbsp; lcd.setCursor(0, 1);<br>
+&nbsp; lcd.print("Target Mt:");<br>
+&nbsp; lcd.print(targetMass, 0);<br>
+&nbsp; lcd.print("g");<br>
+&nbsp; delay(3000);<br>
+&nbsp; conveyorStepper.setSpeed(SPREAD_SPEED);<br>
+&nbsp; digitalWrite(RELAY_BLOWER, LOW);<br>
+&nbsp; cycleComplete = false;<br>
+&nbsp; dryingActive = true;<br>
+&nbsp; lastSensorUpdate = 0;<br>
+&nbsp; lastScreenToggle = 0;<br>
+&nbsp; lastAgitateTime = millis();<br>
+&nbsp; displayPage = 0;<br>
+&nbsp; Serial.println("=== DRYING STARTED ===");<br>
+&nbsp; Serial.println("Time(s),Temp(C),RH(%),Mass(g),Est_MC(%)");<br>
+}<br>
+<br>
+void finishAndUnload() {<br>
+&nbsp; dryingActive = false;<br>
+&nbsp; digitalWrite(RELAY_HEATER, HIGH);<br>
+&nbsp; digitalWrite(RELAY_BLOWER, HIGH);<br>
+&nbsp; // 1. Open gate (half turn)<br>
+&nbsp; lcd.clear();<br>
+&nbsp; lcd.print("TARGET 14% MET!");<br>
+&nbsp; lcd.setCursor(0, 1);<br>
+&nbsp; lcd.print("Opening Gate... ");<br>
+&nbsp; moveGateHalfTurn(true);<br>
+&nbsp; // 2. Switch to high-torque speed &amp; roll backward to unload<br>
+&nbsp; lcd.setCursor(0, 1);<br>
+&nbsp; lcd.print("Unloading Grain.");<br>
+&nbsp; conveyorStepper.setSpeed(UNLOAD_SPEED);<br>
+&nbsp; conveyorStepper.step(-STEPS_PER_REV * 3);<br>
+&nbsp; // 3. Close gate (half turn back)<br>
+&nbsp; lcd.setCursor(0, 1);<br>
+&nbsp; lcd.print("Closing Gate... ");<br>
+&nbsp; moveGateHalfTurn(false);<br>
+&nbsp; lcd.clear();<br>
+&nbsp; lcd.print("DONE! 14% MET&nbsp;&nbsp; ");<br>
+&nbsp; lcd.setCursor(0, 1);<br>
+&nbsp; lcd.print("ENTER = Restart ");<br>
+&nbsp; while (digitalRead(BTN_ENTER) == LOW) { delay(20); }<br>
+&nbsp; cycleComplete = true;<br>
+&nbsp; enterHoldStart = 0;<br>
+}<br>
+<br>
+void setup() {<br>
+&nbsp; Serial.begin(9600);<br>
+&nbsp; dht.begin();<br>
+&nbsp; pinMode(BTN_UP, INPUT_PULLUP);<br>
+&nbsp; pinMode(BTN_DOWN, INPUT_PULLUP);<br>
+&nbsp; pinMode(BTN_ENTER, INPUT_PULLUP);<br>
+&nbsp; pinMode(RELAY_HEATER, OUTPUT);<br>
+&nbsp; pinMode(RELAY_BLOWER, OUTPUT);<br>
+&nbsp; digitalWrite(RELAY_HEATER, HIGH);<br>
+&nbsp; digitalWrite(RELAY_BLOWER, HIGH);<br>
+&nbsp; conveyorStepper.setSpeed(SPREAD_SPEED);<br>
+&nbsp; scale.begin(HX711_DT, HX711_SCK);<br>
+&nbsp; scale.set_scale(CALIBRATION_FACTOR);<br>
+&nbsp; lcd.init();<br>
+&nbsp; lcd.backlight();<br>
+&nbsp; startNewCycle();<br>
+}<br>
+<br>
+void loop() {<br>
+&nbsp; if (cycleComplete) {<br>
+&nbsp;&nbsp;&nbsp; if (isButtonPressed(BTN_ENTER)) {<br>
+&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; while (digitalRead(BTN_ENTER) == LOW) { delay(20); }<br>
+&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; startNewCycle();<br>
+&nbsp;&nbsp;&nbsp; }<br>
+&nbsp;&nbsp;&nbsp; return;<br>
+&nbsp; }<br>
+&nbsp; if (!dryingActive) return;<br>
+&nbsp; if (digitalRead(BTN_ENTER) == LOW) {<br>
+&nbsp;&nbsp;&nbsp; if (enterHoldStart == 0) enterHoldStart = millis();<br>
+&nbsp;&nbsp;&nbsp; if (millis() - enterHoldStart &gt;= 2000) {<br>
+&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; finishAndUnload();<br>
+&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; return;<br>
+&nbsp;&nbsp;&nbsp; }<br>
+&nbsp; } else {<br>
+&nbsp;&nbsp;&nbsp; enterHoldStart = 0;<br>
+&nbsp; }<br>
+&nbsp; unsigned long now = millis();<br>
+&nbsp; // Fast back-and-forth spreader motion<br>
+&nbsp; if (now - lastAgitateTime &gt;= SPREAD_INTERVAL) {<br>
+&nbsp;&nbsp;&nbsp; lastAgitateTime = now;<br>
+&nbsp;&nbsp;&nbsp; conveyorStepper.step(SPREAD_STEPS * agitateDir);<br>
+&nbsp;&nbsp;&nbsp; agitateDir = -agitateDir;<br>
+&nbsp; }<br>
+&nbsp; // Sensor &amp; heater control every 2 seconds<br>
+&nbsp; if (now - lastSensorUpdate &gt;= 2000) {<br>
+&nbsp;&nbsp;&nbsp; lastSensorUpdate = now;<br>
+&nbsp;&nbsp;&nbsp; float t = dht.readTemperature();<br>
+&nbsp;&nbsp;&nbsp; float h = dht.readHumidity();<br>
+&nbsp;&nbsp;&nbsp; if (!isnan(t)) lastTemp = t;<br>
+&nbsp;&nbsp;&nbsp; if (!isnan(h)) lastHum = h;<br>
+&nbsp;&nbsp;&nbsp; if (lastTemp &lt; TEMP_MIN) digitalWrite(RELAY_HEATER, LOW);<br>
+&nbsp;&nbsp;&nbsp; else if (lastTemp &gt;= TEMP_MAX) digitalWrite(RELAY_HEATER, HIGH);<br>
+&nbsp;&nbsp;&nbsp; currentMass = max(0.0f, scale.get_units(5));<br>
+&nbsp;&nbsp;&nbsp; if (currentMass &gt; 0) {<br>
+&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; float dryMatter = initialMass * ((100.0 - initialMC) / 100.0);<br>
+&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; currentMC = 100.0 * (1.0 - (dryMatter / currentMass));<br>
+&nbsp;&nbsp;&nbsp; }<br>
+&nbsp;&nbsp;&nbsp; if (currentMass &lt;= targetMass &amp;&amp; currentMass &gt; 20.0) {<br>
+&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; finishAndUnload();<br>
+&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; return;<br>
+&nbsp;&nbsp;&nbsp; }<br>
+&nbsp;&nbsp;&nbsp; Serial.print(now / 1000); Serial.print(",");<br>
+&nbsp;&nbsp;&nbsp; Serial.print(lastTemp, 1); Serial.print(",");<br>
+&nbsp;&nbsp;&nbsp; Serial.print(lastHum, 1); Serial.print(",");<br>
+&nbsp;&nbsp;&nbsp; Serial.print(currentMass, 1); Serial.print(",");<br>
+&nbsp;&nbsp;&nbsp; Serial.println(currentMC, 1);<br>
+&nbsp; }<br>
+&nbsp; // Alternate LCD pages every 3 seconds<br>
+&nbsp; if (now - lastScreenToggle &gt;= 3000) {<br>
+&nbsp;&nbsp;&nbsp; lastScreenToggle = now;<br>
+&nbsp;&nbsp;&nbsp; displayPage = 1 - displayPage;<br>
+&nbsp;&nbsp;&nbsp; lcd.clear();<br>
+&nbsp;&nbsp;&nbsp; if (displayPage == 0) {<br>
+&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; lcd.print("T:"); lcd.print(lastTemp, 1);<br>
+&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; lcd.print("C RH:"); lcd.print(lastHum, 0); lcd.print("%");<br>
+&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; lcd.setCursor(0, 1);<br>
+&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; lcd.print("MC:"); lcd.print(currentMC, 1); lcd.print("% -&gt; 14%");<br>
+&nbsp;&nbsp;&nbsp; } else {<br>
+&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; lcd.print("Wt:"); lcd.print(currentMass, 0);<br>
+&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; lcd.print("/"); lcd.print(targetMass, 0); lcd.print("g");<br>
+&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; lcd.setCursor(0, 1);<br>
+&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; lcd.print("Hold ENTER=Stop ");<br>
+&nbsp;&nbsp;&nbsp; }<br>
+&nbsp; }<br>
+}<br>
+```[span_5](start_span)[span_5](end_span)<br>
+<br>
+Would you like a `README.md` file drafted to go alongside this code in your GitHub repository[span_6](start_span)[span_6](end_span)?<br>
+</div>
+</body>
+</html>
