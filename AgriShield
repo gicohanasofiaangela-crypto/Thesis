@@ -1,0 +1,265 @@
+#include <Wire.h>
+#include <LiquidCrystal_I2C.h>
+#include <DHT.h>
+#include <HX711.h>
+#include <Servo.h>
+#include <Stepper.h>
+
+// PINS
+#define DHTPIN          2
+#define DHTTYPE         DHT22
+#define RELAY_HEATER    4
+#define RELAY_BLOWER    5
+#define HX711_DT        6
+#define HX711_SCK       7
+#define SERVO_PIN       9
+#define STEPPER_IN1     22
+#define STEPPER_IN2     24
+#define STEPPER_IN3     26
+#define STEPPER_IN4     28
+#define BTN_UP          30
+#define BTN_DOWN        31
+#define BTN_ENTER       32
+
+// HARDWARE
+LiquidCrystal_I2C lcd(0x27, 16, 2);
+DHT dht(DHTPIN, DHTTYPE);
+HX711 scale;
+Servo dischargeGate;
+const int STEPS_PER_REV = 2048;
+Stepper conveyorStepper(STEPS_PER_REV, STEPPER_IN1, STEPPER_IN3, STEPPER_IN2, STEPPER_IN4);
+
+// SETTINGS
+const float TEMP_MIN        = 50.0;
+const float TEMP_MAX        = 60.0;
+const float TARGET_MOISTURE = 14.0;
+float CALIBRATION_FACTOR    = 105.0;
+
+// FAST BACK-AND-FORTH SPREADER SETTINGS
+const int SPREAD_SPEED      = 14;                   // Faster RPM for quick shaking
+const int UNLOAD_SPEED      = 7;                    // High-torque RPM for unloading
+const int SPREAD_STEPS      = STEPS_PER_REV / 6;  // ~60° short stroke (not 360°)
+const int SPREAD_INTERVAL   = 800;                  // Rapid back-and-forth every 0.8s
+
+// 360-DEGREE SERVO HALF-TURN (180°) SETTINGS
+const int SERVO_STOP      = 90;
+const int SERVO_OPEN_SPD  = 50;
+const int SERVO_CLOSE_SPD = 130;
+const int HALF_TURN_MS    = 380;
+
+// VARIABLES
+float initialMass = 0.0, initialMC = 22.0, targetMass = 0.0;
+float currentMass = 0.0, currentMC = 22.0;
+float lastTemp = 0.0, lastHum = 0.0;
+bool dryingActive = false, cycleComplete = false;
+int agitateDir = 1, displayPage = 0;
+unsigned long lastSensorUpdate = 0, lastScreenToggle = 0, lastAgitateTime = 0, enterHoldStart = 0;
+
+void moveGateHalfTurn(bool openGate) {
+  dischargeGate.attach(SERVO_PIN);
+  dischargeGate.write(openGate ? SERVO_OPEN_SPD : SERVO_CLOSE_SPD);
+  delay(HALF_TURN_MS);
+  dischargeGate.write(SERVO_STOP);
+  delay(100);
+  dischargeGate.detach();
+  lcd.init();
+  lcd.backlight();
+}
+
+bool isButtonPressed(int pin) {
+  if (digitalRead(pin) == LOW) {
+    delay(40);
+    if (digitalRead(pin) == LOW) return true;
+  }
+  return false;
+}
+
+float getButtonMoisture() {
+  float mc = 22.0;
+  lcd.clear();
+  lcd.print("Set Start MC%:");
+  while (digitalRead(BTN_ENTER) == LOW) { delay(50); }
+  while (true) {
+    lcd.setCursor(0, 1);
+    lcd.print("MCi: ");
+    lcd.print(mc, 1);
+    lcd.print("%  [OK] ");
+    if (isButtonPressed(BTN_UP)) {
+      mc = min(35.0f, mc + 0.5f);
+      while (digitalRead(BTN_UP) == LOW) { delay(20); }
+    }
+    if (isButtonPressed(BTN_DOWN)) {
+      mc = max(15.0f, mc - 0.5f);
+      while (digitalRead(BTN_DOWN) == LOW) { delay(20); }
+    }
+    if (isButtonPressed(BTN_ENTER)) {
+      while (digitalRead(BTN_ENTER) == LOW) { delay(20); }
+      delay(200);
+      return mc;
+    }
+  }
+}
+
+void startNewCycle() {
+  lcd.clear();
+  lcd.print("Taring Scale...");
+  lcd.setCursor(0, 1);
+  lcd.print("Keep Bed Empty");
+  scale.tare();
+  delay(1500);
+  lcd.clear();
+  lcd.print("Load Palay Batch");
+  while (digitalRead(BTN_ENTER) == HIGH) {
+    float liveWt = max(0.0f, scale.get_units(5));
+    lcd.setCursor(0, 1);
+    lcd.print("Wt:");
+    lcd.print(liveWt, 0);
+    lcd.print("g [ENTER]  ");
+    delay(150);
+  }
+  while (digitalRead(BTN_ENTER) == LOW) { delay(20); }
+  delay(200);
+  initialMass = scale.get_units(10);
+  if (initialMass < 50.0) initialMass = 500.0;
+  initialMC = getButtonMoisture();
+  currentMC = initialMC;
+  targetMass = initialMass * ((100.0 - initialMC) / (100.0 - TARGET_MOISTURE));
+  lcd.clear();
+  lcd.print("Mi:");
+  lcd.print(initialMass, 0);
+  lcd.print("g MC:");
+  lcd.print(initialMC, 1);
+  lcd.print("%");
+  lcd.setCursor(0, 1);
+  lcd.print("Target Mt:");
+  lcd.print(targetMass, 0);
+  lcd.print("g");
+  delay(3000);
+  conveyorStepper.setSpeed(SPREAD_SPEED);
+  digitalWrite(RELAY_BLOWER, LOW);
+  cycleComplete = false;
+  dryingActive = true;
+  lastSensorUpdate = 0;
+  lastScreenToggle = 0;
+  lastAgitateTime = millis();
+  displayPage = 0;
+  Serial.println("=== DRYING STARTED ===");
+  Serial.println("Time(s),Temp(C),RH(%),Mass(g),Est_MC(%)");
+}
+
+void finishAndUnload() {
+  dryingActive = false;
+  digitalWrite(RELAY_HEATER, HIGH);
+  digitalWrite(RELAY_BLOWER, HIGH);
+  // 1. Open gate (half turn)
+  lcd.clear();
+  lcd.print("TARGET 14% MET!");
+  lcd.setCursor(0, 1);
+  lcd.print("Opening Gate... ");
+  moveGateHalfTurn(true);
+  // 2. Switch to high-torque speed & roll backward to unload
+  lcd.setCursor(0, 1);
+  lcd.print("Unloading Grain.");
+  conveyorStepper.setSpeed(UNLOAD_SPEED);
+  conveyorStepper.step(-STEPS_PER_REV * 3);
+  // 3. Close gate (half turn back)
+  lcd.setCursor(0, 1);
+  lcd.print("Closing Gate... ");
+  moveGateHalfTurn(false);
+  lcd.clear();
+  lcd.print("DONE! 14% MET   ");
+  lcd.setCursor(0, 1);
+  lcd.print("ENTER = Restart ");
+  while (digitalRead(BTN_ENTER) == LOW) { delay(20); }
+  cycleComplete = true;
+  enterHoldStart = 0;
+}
+
+void setup() {
+  Serial.begin(9600);
+  dht.begin();
+  pinMode(BTN_UP, INPUT_PULLUP);
+  pinMode(BTN_DOWN, INPUT_PULLUP);
+  pinMode(BTN_ENTER, INPUT_PULLUP);
+  pinMode(RELAY_HEATER, OUTPUT);
+  pinMode(RELAY_BLOWER, OUTPUT);
+  digitalWrite(RELAY_HEATER, HIGH);
+  digitalWrite(RELAY_BLOWER, HIGH);
+  conveyorStepper.setSpeed(SPREAD_SPEED);
+  scale.begin(HX711_DT, HX711_SCK);
+  scale.set_scale(CALIBRATION_FACTOR);
+  lcd.init();
+  lcd.backlight();
+  startNewCycle();
+}
+
+void loop() {
+  if (cycleComplete) {
+    if (isButtonPressed(BTN_ENTER)) {
+      while (digitalRead(BTN_ENTER) == LOW) { delay(20); }
+      startNewCycle();
+    }
+    return;
+  }
+  if (!dryingActive) return;
+  if (digitalRead(BTN_ENTER) == LOW) {
+    if (enterHoldStart == 0) enterHoldStart = millis();
+    if (millis() - enterHoldStart >= 2000) {
+      finishAndUnload();
+      return;
+    }
+  } else {
+    enterHoldStart = 0;
+  }
+  unsigned long now = millis();
+  // Fast back-and-forth spreader motion
+  if (now - lastAgitateTime >= SPREAD_INTERVAL) {
+    lastAgitateTime = now;
+    conveyorStepper.step(SPREAD_STEPS * agitateDir);
+    agitateDir = -agitateDir;
+  }
+  // Sensor & heater control every 2 seconds
+  if (now - lastSensorUpdate >= 2000) {
+    lastSensorUpdate = now;
+    float t = dht.readTemperature();
+    float h = dht.readHumidity();
+    if (!isnan(t)) lastTemp = t;
+    if (!isnan(h)) lastHum = h;
+    if (lastTemp < TEMP_MIN) digitalWrite(RELAY_HEATER, LOW);
+    else if (lastTemp >= TEMP_MAX) digitalWrite(RELAY_HEATER, HIGH);
+    currentMass = max(0.0f, scale.get_units(5));
+    if (currentMass > 0) {
+      float dryMatter = initialMass * ((100.0 - initialMC) / 100.0);
+      currentMC = 100.0 * (1.0 - (dryMatter / currentMass));
+    }
+    if (currentMass <= targetMass && currentMass > 20.0) {
+      finishAndUnload();
+      return;
+    }
+    Serial.print(now / 1000); Serial.print(",");
+    Serial.print(lastTemp, 1); Serial.print(",");
+    Serial.print(lastHum, 1); Serial.print(",");
+    Serial.print(currentMass, 1); Serial.print(",");
+    Serial.println(currentMC, 1);
+  }
+  // Alternate LCD pages every 3 seconds
+  if (now - lastScreenToggle >= 3000) {
+    lastScreenToggle = now;
+    displayPage = 1 - displayPage;
+    lcd.clear();
+    if (displayPage == 0) {
+      lcd.print("T:"); lcd.print(lastTemp, 1);
+      lcd.print("C RH:"); lcd.print(lastHum, 0); lcd.print("%");
+      lcd.setCursor(0, 1);
+      lcd.print("MC:"); lcd.print(currentMC, 1); lcd.print("% -> 14%");
+    } else {
+      lcd.print("Wt:"); lcd.print(currentMass, 0);
+      lcd.print("/"); lcd.print(targetMass, 0); lcd.print("g");
+      lcd.setCursor(0, 1);
+      lcd.print("Hold ENTER=Stop ");
+    }
+  }
+}
+```[span_5](start_span)[span_5](end_span)
+
+Would you like a `README.md` file drafted to go alongside this code in your GitHub repository[span_6](start_span)[span_6](end_span)?
